@@ -26,6 +26,20 @@ import 'firestore_sync_support.dart';
 /// write it. Documents written past the adapter (console, other clients)
 /// need the field as well, or delta pulls will not see them.
 ///
+/// ## Offline behaviour
+///
+/// The adapter only ever talks to the server. Firestore's own offline cache is
+/// bypassed: an empty cache would look like an empty collection, and a write
+/// queued by the SDK would land later without any conflict check. Without a
+/// connection every call fails, and the engine retries it later.
+///
+/// ## Conflicts
+///
+/// Pushes run in a transaction that compares each document with
+/// [PushItem.baseAnchor]. A document changed by somebody else in the meantime
+/// is reported as [PushStatus.conflict] instead of being overwritten. This
+/// costs one read per pushed document.
+///
 /// Firestore keeps no per-document version and cannot report deleted
 /// documents in a query, so:
 /// - the only conflict anchor is the server timestamp
@@ -42,6 +56,7 @@ class FirestoreSyncAdapter implements SyncRemoteAdapter {
     this.deletedField,
     this.pageSize = 200,
     this.fetchAnchorsAfterPush = true,
+    this.timeout = const Duration(seconds: 30),
   })  : _firestore = firestore,
         assert(pageSize > 0, 'pageSize must be positive');
 
@@ -70,6 +85,14 @@ class FirestoreSyncAdapter implements SyncRemoteAdapter {
   /// records without a conflict anchor until the next pull — a concurrent edit
   /// in that window would go undetected.
   final bool fetchAnchorsAfterPush;
+
+  /// How long a single request may take before it counts as unreachable.
+  ///
+  /// Without a limit, a request made offline could keep a sync pass — and
+  /// everything waiting for it — open until the connection returns.
+  final Duration timeout;
+
+  static const GetOptions _fromServer = GetOptions(source: Source.server);
 
   FirebaseFirestore get _db => _firestore ?? FirebaseFirestore.instance;
 
@@ -106,7 +129,8 @@ class FirestoreSyncAdapter implements SyncRemoteAdapter {
         );
       }
 
-      final snapshot = await query.limit(pageSize).get();
+      final snapshot =
+          await query.limit(pageSize).get(_fromServer).timeout(timeout);
       if (snapshot.docs.isEmpty) {
         return DeltaResult(nextCursor: cursor);
       }
@@ -123,7 +147,7 @@ class FirestoreSyncAdapter implements SyncRemoteAdapter {
         }
         changed.add(RemoteRecord(
           id: doc.id,
-          data: data,
+          data: toPlainDocument(data),
           anchor: anchorFrom(data, updatedAtField),
         ));
       }
@@ -159,8 +183,11 @@ class FirestoreSyncAdapter implements SyncRemoteAdapter {
         : FirestoreCursor(updatedAt: time, docId: doc.id);
   }
 
-  /// Firestore rejects a `WriteBatch` with more than 500 operations.
-  static const int _maxBatchOperations = 500;
+  /// How many documents share one transaction.
+  ///
+  /// Every document is read before it is written, so a transaction has to stay
+  /// small enough to finish within [timeout].
+  static const int _maxBatchOperations = 100;
 
   @override
   Future<List<PushResult>> pushBatch(List<PushItem> items) async {
@@ -177,39 +204,17 @@ class FirestoreSyncAdapter implements SyncRemoteAdapter {
   }
 
   Future<List<PushResult>> _commit(List<PushItem> items) async {
+    final Set<String> conflicts;
     try {
-      final batch = _db.batch();
-      for (final item in items) {
-        final ref = _db.collection(item.collection).doc(item.id);
-        if (item.isDelete) {
-          final flagField = deletedField;
-          if (flagField == null) {
-            batch.delete(ref);
-          } else {
-            // Remote soft-delete, so the deletion itself is something a later
-            // delta pull can report to other devices.
-            batch.set(
-              ref,
-              <String, dynamic>{
-                flagField: true,
-                updatedAtField: FieldValue.serverTimestamp(),
-              },
-              SetOptions(merge: true),
-            );
-          }
-          continue;
-        }
-        // The delta field is stamped on every write, whether or not the
-        // document carries it: a stale or missing value would hide this
-        // change from every other device's delta pull.
-        batch.set(ref, <String, dynamic>{
-          ..._resolveServerTimestamps(item.data!),
-          updatedAtField: FieldValue.serverTimestamp(),
-        });
-      }
-      await batch.commit();
+      conflicts = await _db
+          .runTransaction(
+            (transaction) => _writeUnlessChanged(transaction, items),
+            timeout: timeout,
+          )
+          // The transaction's own timeout is enforced by the native SDKs only.
+          .timeout(timeout + const Duration(seconds: 5));
     } catch (error, stackTrace) {
-      // A Firestore batch is atomic: if the commit failed, nothing landed.
+      // A transaction is atomic: if it failed, nothing landed.
       // The uniform status across all items says exactly that, and the engine
       // keeps every one of them dirty.
       final syncError = mapFirestoreError(error, stackTrace);
@@ -230,7 +235,10 @@ class FirestoreSyncAdapter implements SyncRemoteAdapter {
     // conflict anchor until the next pull refreshes it.
     Map<String, RemoteAnchor> anchors;
     try {
-      anchors = await _readBackAnchors(items);
+      anchors = await _readBackAnchors([
+        for (final item in items)
+          if (!conflicts.contains(_anchorKey(item.collection, item.id))) item,
+      ]);
     } catch (_) {
       anchors = const <String, RemoteAnchor>{};
     }
@@ -239,10 +247,68 @@ class FirestoreSyncAdapter implements SyncRemoteAdapter {
       for (final item in items)
         PushResult(
           id: item.id,
-          status: PushStatus.success,
+          status: conflicts.contains(_anchorKey(item.collection, item.id))
+              ? PushStatus.conflict
+              : PushStatus.success,
           newAnchor: anchors[_anchorKey(item.collection, item.id)],
         ),
     ];
+  }
+
+  /// Writes every item whose document is still in the state the push is based
+  /// on, and returns the keys of the others.
+  ///
+  /// May run several times, so it must not keep state between runs.
+  Future<Set<String>> _writeUnlessChanged(
+    Transaction transaction,
+    List<PushItem> items,
+  ) async {
+    final flagField = deletedField;
+    final conflicts = <String>{};
+
+    // Firestore requires all reads of a transaction before its first write.
+    for (final item in items) {
+      final snapshot =
+          await transaction.get(_db.collection(item.collection).doc(item.id));
+      final data = snapshot.data();
+      final conflict = isPushConflict(
+        base: item.baseAnchor,
+        remoteExists: snapshot.exists,
+        remoteDeleted: flagField != null && data?[flagField] == true,
+        remoteUpdatedAt: readTimestamp(data?[updatedAtField]),
+        isDelete: item.isDelete,
+        softDeletes: flagField != null,
+      );
+      if (conflict) conflicts.add(_anchorKey(item.collection, item.id));
+    }
+
+    for (final item in items) {
+      if (conflicts.contains(_anchorKey(item.collection, item.id))) continue;
+      final ref = _db.collection(item.collection).doc(item.id);
+      if (!item.isDelete) {
+        // The delta field is stamped on every write, whether or not the
+        // document carries it: a stale or missing value would hide this change
+        // from every other device's delta pull.
+        transaction.set(ref, <String, dynamic>{
+          ..._resolveServerTimestamps(item.data!),
+          updatedAtField: FieldValue.serverTimestamp(),
+        });
+      } else if (flagField == null) {
+        transaction.delete(ref);
+      } else {
+        // Remote soft-delete, so the deletion itself is something a later
+        // delta pull can report to other devices.
+        transaction.set(
+          ref,
+          <String, dynamic>{
+            flagField: true,
+            updatedAtField: FieldValue.serverTimestamp(),
+          },
+          SetOptions(merge: true),
+        );
+      }
+    }
+    return conflicts;
   }
 
   /// Anchors are keyed by collection *and* id: one batch may contain the same
@@ -276,7 +342,8 @@ class FirestoreSyncAdapter implements SyncRemoteAdapter {
         final snapshot = await _db
             .collection(entry.key)
             .where(FieldPath.documentId, whereIn: chunk)
-            .get();
+            .get(_fromServer)
+            .timeout(timeout);
         for (final doc in snapshot.docs) {
           anchors[_anchorKey(entry.key, doc.id)] =
               anchorFrom(doc.data(), updatedAtField);

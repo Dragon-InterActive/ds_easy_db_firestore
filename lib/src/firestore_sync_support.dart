@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -96,7 +97,9 @@ SyncError mapFirestoreError(Object error, StackTrace stackTrace) {
     );
   }
 
-  if (error is SocketException || error is HttpException) {
+  if (error is SocketException ||
+      error is HttpException ||
+      error is TimeoutException) {
     return SyncError(
       SyncErrorKind.transient,
       message: 'The backend could not be reached.',
@@ -184,4 +187,52 @@ DateTime? readTimestamp(Object? value) {
   }
   if (value is String) return DateTime.tryParse(value)?.toUtc();
   return null;
+}
+
+/// Converts a document into values every local cache can store.
+///
+/// Firestore returns its own [Timestamp] class, which neither Hive nor a JSON
+/// based cache can write. Timestamps become UTC `DateTime`s, at every depth;
+/// everything else is passed on unchanged. `GeoPoint`, `Blob` and
+/// `DocumentReference` have no plain equivalent: a collection using them needs
+/// a cache that can store them, e.g. Hive with registered adapters.
+Map<String, dynamic> toPlainDocument(Map<String, dynamic> data) =>
+    <String, dynamic>{
+      for (final entry in data.entries) entry.key: _toPlain(entry.value),
+    };
+
+Object? _toPlain(Object? value) {
+  if (value is Timestamp) return value.toDate().toUtc();
+  if (value is Map) {
+    return <String, dynamic>{
+      for (final entry in value.entries)
+        entry.key.toString(): _toPlain(entry.value),
+    };
+  }
+  if (value is List) return value.map(_toPlain).toList();
+  return value;
+}
+
+/// Whether the remote record is in another state than the one a push is based
+/// on, so that writing it would silently overwrite somebody else's change.
+///
+/// [base] is the anchor the engine last saw, `null` for a record it has never
+/// synced. [remoteDeleted] says that the record carries the soft-delete flag,
+/// [softDeletes] that the collection uses one at all.
+bool isPushConflict({
+  required RemoteAnchor? base,
+  required bool remoteExists,
+  required bool isDelete,
+  bool remoteDeleted = false,
+  bool softDeletes = false,
+  DateTime? remoteUpdatedAt,
+}) {
+  if (!remoteExists) {
+    // Already gone: a delete has nothing left to do. An edit collides with
+    // that removal — unless the collection soft-deletes. Then nobody will ever
+    // report a removed record, and the only way forward is to write it again.
+    return !isDelete && base != null && !softDeletes;
+  }
+  if (remoteDeleted && (isDelete || base == null)) return false;
+  return remoteUpdatedAt != base?.updatedAt;
 }

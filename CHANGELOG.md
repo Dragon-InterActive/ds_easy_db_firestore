@@ -1,3 +1,15 @@
+## 1.2.0
+
+* Fixed: pulled documents contained Firestore `Timestamp`s, which no local cache
+  could store; a sync into Hive or SharedPreferences failed. They arrive as UTC
+  `DateTime` now.
+* Fixed: offline, a pull could read an empty local Firestore cache as an empty
+  collection, and a push waited for the connection without a limit. The adapter
+  only talks to the server now, limited by the new `timeout` (30 s).
+* Pushes run in a transaction and report documents changed by somebody else as
+  `PushStatus.conflict` instead of overwriting them. This costs one read per
+  pushed document.
+
 ## 1.1.0
 
 * The sync adapter stamps `updatedAt` with the server time on every push.

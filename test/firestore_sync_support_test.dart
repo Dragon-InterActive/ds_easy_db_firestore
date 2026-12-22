@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:ds_easy_db_firestore/ds_easy_db_firestore.dart';
+import 'package:ds_easy_db_firestore/src/firestore_sync_support.dart'
+    show isPushConflict;
 import 'package:ds_sync_contract/ds_sync_contract.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -204,6 +207,104 @@ void main() {
             .capabilities
             .supportsDeltaDeletes,
         isTrue,
+      );
+    });
+  });
+
+  test('toPlainDocument converts timestamps at every depth', () {
+    final time = DateTime.utc(2026, 6, 1, 12, 0, 0, 123, 456);
+    final stamp = Timestamp.fromDate(time);
+    expect(
+      toPlainDocument({
+        'a': stamp,
+        'b': {'c': stamp},
+        'd': [stamp, 1],
+        'e': 'x',
+      }),
+      {
+        'a': time,
+        'b': {'c': time},
+        'd': [time, 1],
+        'e': 'x',
+      },
+    );
+  });
+
+  test('a timeout counts as unreachable', () {
+    final error = mapFirestoreError(TimeoutException('x'), StackTrace.empty);
+    expect(error.kind, SyncErrorKind.transient);
+  });
+
+  group('isPushConflict', () {
+    final seen = RemoteAnchor(updatedAt: DateTime.utc(2026, 6, 1));
+    final newer = DateTime.utc(2026, 6, 2);
+
+    test('an unchanged record may be written and deleted', () {
+      for (final isDelete in [true, false]) {
+        expect(
+          isPushConflict(
+            base: seen,
+            remoteExists: true,
+            remoteUpdatedAt: seen.updatedAt,
+            isDelete: isDelete,
+          ),
+          isFalse,
+        );
+      }
+    });
+
+    test('a record changed since then is a conflict', () {
+      for (final base in [seen, null]) {
+        expect(
+          isPushConflict(
+            base: base,
+            remoteExists: true,
+            remoteUpdatedAt: newer,
+            isDelete: false,
+          ),
+          isTrue,
+        );
+      }
+    });
+
+    test('a new record is created', () {
+      expect(
+        isPushConflict(base: null, remoteExists: false, isDelete: false),
+        isFalse,
+      );
+    });
+
+    test('an edit of a removed record is a conflict, a delete is not', () {
+      expect(
+        isPushConflict(base: seen, remoteExists: false, isDelete: false),
+        isTrue,
+      );
+      expect(
+        isPushConflict(base: seen, remoteExists: false, isDelete: true),
+        isFalse,
+      );
+    });
+
+    test('with soft-deletes a removed record can be written again', () {
+      expect(
+        isPushConflict(
+          base: seen,
+          remoteExists: false,
+          isDelete: false,
+          softDeletes: true,
+        ),
+        isFalse,
+      );
+      expect(
+        isPushConflict(
+          base: null,
+          remoteExists: true,
+          remoteDeleted: true,
+          remoteUpdatedAt: newer,
+          isDelete: false,
+          softDeletes: true,
+        ),
+        isFalse,
       );
     });
   });
